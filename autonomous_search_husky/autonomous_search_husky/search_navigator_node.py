@@ -35,7 +35,11 @@ class SearchNavigatorNode(Node):
         self.declare_parameter("largura_faixa_zigzag", 5.0)
         self.declare_parameter("max_faixas_zigzag", 30)
         self.declare_parameter("parar_por_cobertura_visual", True)
+        self.declare_parameter("area_minima_insegura", 2.0)
+        self.declare_parameter("max_tentativas_fronteira", 5)
+        self.declare_parameter("raio_max_visao_camera", 3.5)
         self.declare_parameter("csv_path", '~/pe_husky/historico_trajetorias.csv')
+        self.declare_parameter("largura_minima_insegura", 0.3)
         
         self.navigator = navigator
         self.tf_buffer = Buffer()
@@ -60,6 +64,10 @@ class SearchNavigatorNode(Node):
         self.largura_faixa_zigzag = self.get_parameter("largura_faixa_zigzag").value
         self.max_faixas_zigzag = self.get_parameter("max_faixas_zigzag").value
         self.parar_por_cobertura_visual = self.get_parameter("parar_por_cobertura_visual").value
+        self.area_minima_m2 = self.get_parameter("area_minima_insegura").value
+        self.max_tentativas = self.get_parameter("max_tentativas_fronteira").value
+        self.raio_max_visao_m = self.get_parameter("raio_max_visao_camera").value
+        self.largura_minima_m = self.get_parameter("largura_minima_insegura").value
 
         self.tempo_inicio_missao = None
         self.tempo_inicio = time.time()
@@ -198,14 +206,15 @@ class SearchNavigatorNode(Node):
                 self.exploracao_concluida = False
                 self.zigzag_concluido = False
                 self.pausado = False
-                self.reiniciar_solicitado = True
+                self.reiniciar_solicitado = False
                 self.get_logger().info(f"INICIANDO BUSCA ({self.algoritmo_atual})")
                 
             elif acao == "parar_busca":
                 self.exploracao_concluida = False
+                self.reiniciar_solicitado = True
                 self.zigzag_concluido = False
                 self.pausado = True
-                self.get_logger().info("PARANDO BUSCA E LIMPANDO MEMÓRIA")
+                self.get_logger().info("PARANDO BUSCA")
                 
             elif acao == "pausar":
                 self.pausado = True
@@ -250,6 +259,15 @@ class SearchNavigatorNode(Node):
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         return x, y, yaw
 
+    def tem_linha_de_visada(self, obstaculos, x0, y0, x1, y1):
+        dist_px = int(math.hypot(x1 - x0, y1 - y0))
+        if dist_px <= 1:
+            return True
+        xs = np.linspace(x0, x1, dist_px).astype(int)
+        ys = np.linspace(y0, y1, dist_px).astype(int)
+        return not np.any(obstaculos[ys[:-1], xs[:-1]] > 0)
+
+
     def calcular_fronteira(self):
         if self.mapa_atual is None or self.memoria_camera is None:
             return None
@@ -262,35 +280,70 @@ class SearchNavigatorNode(Node):
         origem_x = self.mapa_atual.info.origin.position.x
         origem_y = self.mapa_atual.info.origin.position.y
 
+        area_minima_m2 = self.area_minima_m2
+        largura_minima_m = self.largura_minima_m
+        max_tentativas =  self.max_tentativas
+        raio_max_visao_m = self.raio_max_visao_m
+        if not hasattr(self, 'tentativas_fronteira'):
+            self.tentativas_fronteira = []
+
+        area_pixel = res * res
+        raio_visao_px = max(1, int(raio_max_visao_m / res))
+
         grid = np.array(self.mapa_atual.data).reshape((h, w))
         raio_px = max(1, int(self.raio_seguranca / res))
         tam_kernel = raio_px * 2 + 1
-        
+
         kernel_obstaculo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tam_kernel, tam_kernel))
-        espaco_livre = np.uint8(grid == 0) * 255
-        obstaculos = np.uint8(grid >= 50) * 255
-        
+
+        # Inclui tanto o branco (0) quanto o cinza claro (1..89, mapeado só pelo SLAM) como espaço livre
+        espaco_livre = np.uint8((grid >= 0) & (grid < 90)) * 255
+        # Apenas obstáculos reais (100), evitando confundir a área cinza claro (50) com parede
+        obstaculos = np.uint8(grid >= 90) * 255
+
         obstaculos_inflados = cv2.dilate(obstaculos, kernel_obstaculo, iterations=1)
         livre_seguro = cv2.bitwise_and(espaco_livre, cv2.bitwise_not(obstaculos_inflados))
+
+        visto = np.uint8(self.memoria_camera == 1) * 255
+        nao_visto = cv2.bitwise_and(espaco_livre, cv2.bitwise_not(visto))
+        nao_visto_inseguro = cv2.bitwise_and(nao_visto, cv2.bitwise_not(livre_seguro))
 
         for (bx, by, r_px) in self.pontos_banidos:
             bx_px = int((bx - origem_x) / res)
             by_px = int((by - origem_y) / res)
             cv2.circle(livre_seguro, (bx_px, by_px), r_px, 0, -1)
+            cv2.circle(nao_visto_inseguro, (bx_px, by_px), r_px, 0, -1)
 
-        visto = np.uint8(self.memoria_camera == 1) * 255
+        # Filtro de grossura mínima para evitar filetinhos finos ao longo de paredes
+        if largura_minima_m > 0 and np.any(nao_visto_inseguro):
+            dist_interna = cv2.distanceTransform(nao_visto_inseguro, cv2.DIST_L2, 5)
+            raio_min_px = (largura_minima_m / res) / 2.0
+            nucleo_grosso = np.uint8(dist_interna >= raio_min_px) * 255
+
+            if np.any(nucleo_grosso):
+                r_exp = max(1, int(math.ceil(raio_min_px)))
+                kernel_exp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r_exp * 2 + 1, r_exp * 2 + 1))
+                nao_visto_inseguro = cv2.bitwise_and(
+                    nao_visto_inseguro,
+                    cv2.dilate(nucleo_grosso, kernel_exp, iterations=1)
+                )
+            else:
+                nao_visto_inseguro.fill(0)
+
         kernel_fronteira = np.ones((3, 3), np.uint8)
         borda_visto = cv2.morphologyEx(visto, cv2.MORPH_GRADIENT, kernel_fronteira)
-        bordas = cv2.bitwise_and(borda_visto, livre_seguro)
+        bordas_seguras = cv2.bitwise_and(borda_visto, livre_seguro)
 
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(bordas, connectivity=8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bordas_seguras, connectivity=8)
         fronteiras_validas = []
         rx, ry, ryaw = self.get_robot_pose()
-        if rx is None: return None
-        
+        if rx is None:
+            return None
+
         rpx = int((rx - origem_x) / res)
         rpy = int((ry - origem_y) / res)
 
+        # 1. Fronteiras tradicionais em área segura (transição branco -> cinza claro)
         for i in range(1, num_labels):
             if stats[i, cv2.CC_STAT_AREA] > 5:
                 y_idx, x_idx = np.where(labels == i)
@@ -298,88 +351,192 @@ class SearchNavigatorNode(Node):
                 distancias_sq = (x_idx - rpx)**2 + (y_idx - rpy)**2
                 melhor_idx = np.argmin(distancias_sq)
                 cx, cy = x_idx[melhor_idx], y_idx[melhor_idx]
-                
+
                 ax = (cx * res) + origem_x
                 ay = (cy * res) + origem_y
                 dist = math.hypot(ax - rx, ay - ry)
-                ang_alvo = math.atan2(ay - ry, ax - rx)
-                
-                diff_ang = abs((ang_alvo - ryaw + math.pi) % (2 * math.pi) - math.pi)
-                custo = dist + (diff_ang * 1.5) 
-                
-                fronteiras_validas.append((ax, ay, dist, custo, ang_alvo))
+                ang_viagem = math.atan2(ay - ry, ax - rx)
+
+                diff_ang = abs((ang_viagem - ryaw + math.pi) % (2 * math.pi) - math.pi)
+                custo = dist + (diff_ang * 1.5)
+
+                fronteiras_validas.append((ax, ay, ax, ay, dist, custo, ang_viagem, ang_viagem, False))
+
+        # 2. Áreas não descobertas >= X m² e grossura >= Y m dentro da zona não segura
+        num_ins, labels_ins, stats_ins, _ = cv2.connectedComponentsWithStats(nao_visto_inseguro, connectivity=8)
+
+        for i in range(1, num_ins):
+            area_px_atual = stats_ins[i, cv2.CC_STAT_AREA]
+            if (area_px_atual * area_pixel) < area_minima_m2:
+                continue
+
+            y_idx, x_idx = np.where(labels_ins == i)
+            mask_visivel = borda_visto[y_idx, x_idx] > 0
+            if not np.any(mask_visivel):
+                continue
+
+            fx_cand = x_idx[mask_visivel]
+            fy_cand = y_idx[mask_visivel]
+
+            dist_robo_sq = (fx_cand - rpx)**2 + (fy_cand - rpy)**2
+            idx_foco = np.argmin(dist_robo_sq)
+            fx_px, fy_px = fx_cand[idx_foco], fy_cand[idx_foco]
+
+            fx = (fx_px * res) + origem_x
+            fy = (fy_px * res) + origem_y
+
+            tentativa_reg = None
+            for item in self.tentativas_fronteira:
+                if math.hypot(item['fx'] - fx, item['fy'] - fy) < 0.5:
+                    tentativa_reg = item
+                    break
+
+            if tentativa_reg is not None and tentativa_reg['count'] >= max_tentativas:
+                raio_ban_px = max(15, min(35, int(math.sqrt(area_px_atual) * 1.5)))
+                self.get_logger().warn(
+                    f"Área não descoberta persistente após {max_tentativas} tentativas em ({fx:.2f}, {fy:.2f}). Banindo região!"
+                )
+                self.pontos_banidos.append((fx, fy, raio_ban_px))
+                self.tentativas_fronteira.remove(tentativa_reg)
+                continue
+
+            x_min = max(0, fx_px - raio_visao_px)
+            x_max = min(w, fx_px + raio_visao_px + 1)
+            y_min = max(0, fy_px - raio_visao_px)
+            y_max = min(h, fy_px + raio_visao_px + 1)
+
+            janela_segura = livre_seguro[y_min:y_max, x_min:x_max].copy()
+
+            if tentativa_reg is not None and tentativa_reg['count'] >= 1:
+                ant_px = int((tentativa_reg['ultimo_sx'] - origem_x) / res) - x_min
+                ant_py = int((tentativa_reg['ultimo_sy'] - origem_y) / res) - y_min
+                raio_evitar_px = max(2, int(0.6 / res))
+                cv2.circle(janela_segura, (ant_px, ant_py), raio_evitar_px, 0, -1)
+
+            local_y, local_x = np.where(janela_segura == 255)
+            if len(local_x) == 0:
+                continue
+
+            cand_x = local_x + x_min
+            cand_y = local_y + y_min
+            dist_safe_sq = (cand_x - fx_px)**2 + (cand_y - fy_px)**2
+            ordem_cands = np.argsort(dist_safe_sq)
+
+            sx_px, sy_px = None, None
+            for idx_c in ordem_cands[:40]:
+                cx_c, cy_c = cand_x[idx_c], cand_y[idx_c]
+                if self.tem_linha_de_visada(obstaculos, cx_c, cy_c, fx_px, fy_px):
+                    sx_px, sy_px = cx_c, cy_c
+                    break
+
+            if sx_px is None:
+                sx_px, sy_px = cand_x[ordem_cands[0]], cand_y[ordem_cands[0]]
+
+            sx = (sx_px * res) + origem_x
+            sy = (sy_px * res) + origem_y
+
+            dist = math.hypot(sx - rx, sy - ry)
+            ang_viagem = math.atan2(sy - ry, sx - rx)
+            ang_olhar = math.atan2(fy - sy, fx - sx)
+
+            diff_ang = abs((ang_viagem - ryaw + math.pi) % (2 * math.pi) - math.pi)
+            penalidade_tentativa = (tentativa_reg['count'] * 1.5) if tentativa_reg else 0.0
+            custo = dist + (diff_ang * 1.5) + 1.0 + penalidade_tentativa
+
+            fronteiras_validas.append((sx, sy, fx, fy, dist, custo, ang_viagem, ang_olhar, True))
 
         if not fronteiras_validas:
             duracao = time.time() - self.tempo_inicio
             self.get_logger().info(f"COBERTURA VISUAL 100% CONCLUÍDA! (Tempo: {duracao:.4f}s)")
             self.exploracao_concluida = True
             return None
-                
-        fronteiras_validas.sort(key=lambda x: x[3]) 
-        alvo_x, alvo_y, dist, _, ang_alvo = fronteiras_validas[0]
-        
-        self.ultimo_alvo_x = alvo_x
-        self.ultimo_alvo_y = alvo_y
-        
+
+        fronteiras_validas.sort(key=lambda x: x[5])
+        sx, sy, fx, fy, dist, _, ang_viagem, ang_olhar, eh_insegura = fronteiras_validas[0]
+
+        if eh_insegura:
+            atualizado = False
+            for item in self.tentativas_fronteira:
+                if math.hypot(item['fx'] - fx, item['fy'] - fy) < 0.5:
+                    item['count'] += 1
+                    item['ultimo_sx'] = sx
+                    item['ultimo_sy'] = sy
+                    atualizado = True
+                    break
+            if not atualizado:
+                self.tentativas_fronteira.append({
+                    'fx': fx,
+                    'fy': fy,
+                    'count': 1,
+                    'ultimo_sx': sx,
+                    'ultimo_sy': sy
+                })
+
+        alvo_x, alvo_y = sx, sy
+        ang_destino = ang_olhar
+        self.ultimo_alvo_x = fx
+        self.ultimo_alvo_y = fy
+
         if dist > self.limite_distancia_nav:
             self.get_logger().info(f"Fronteira distante ({dist:.2f}m). Projetando alvo a {self.limite_distancia_nav}m...")
             ponto_seguro_encontrado = False
             dist_teste = self.limite_distancia_nav
-            passo = res 
-            
+            passo = res
+
             while dist_teste > 0.4:
-                tx = rx + dist_teste * math.cos(ang_alvo)
-                ty = ry + dist_teste * math.sin(ang_alvo)
+                tx = rx + dist_teste * math.cos(ang_viagem)
+                ty = ry + dist_teste * math.sin(ang_viagem)
                 tpx = int((tx - origem_x) / res)
                 tpy = int((ty - origem_y) / res)
-                
+
                 if 0 <= tpx < w and 0 <= tpy < h:
                     if livre_seguro[tpy, tpx] == 255:
                         alvo_x, alvo_y = tx, ty
+                        ang_destino = ang_viagem
                         ponto_seguro_encontrado = True
                         break
-                        
-                dist_teste -= passo 
-                
-            # LÓGICA DE CONTINGÊNCIA: 9m, 8m, 7m, ..., 1m e Banimento
+
+                dist_teste -= passo
+
             if not ponto_seguro_encontrado:
                 self.get_logger().warn(f"Projeção de {self.limite_distancia_nav}m falhou. Acionando contingência...")
                 if dist <= 9.0:
-                    alvo_x, alvo_y = self.ultimo_alvo_x, self.ultimo_alvo_y
+                    alvo_x, alvo_y = sx, sy
                 else:
                     distancias_contingencia = [9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
                     contingencia_resolvida = False
-                    
+
                     for d_cont in distancias_contingencia:
                         dist_t = d_cont
-                        limite_recuo = d_cont - 0.5 
-                        
+                        limite_recuo = d_cont - 0.5
+
                         while dist_t > limite_recuo:
-                            tx = rx + dist_t * math.cos(ang_alvo)
-                            ty = ry + dist_t * math.sin(ang_alvo)
+                            tx = rx + dist_t * math.cos(ang_viagem)
+                            ty = ry + dist_t * math.sin(ang_viagem)
                             tpx = int((tx - origem_x) / res)
                             tpy = int((ty - origem_y) / res)
-                            
+
                             if 0 <= tpx < w and 0 <= tpy < h and livre_seguro[tpy, tpx] == 255:
                                 alvo_x, alvo_y = tx, ty
                                 contingencia_resolvida = True
                                 break
                             dist_t -= passo
-                            
+
                         if contingencia_resolvida:
                             break
-                            
+
                     if not contingencia_resolvida:
                         self.get_logger().warn("Todas as contingências falharam. Banindo fronteira inalcançável!")
                         self.pontos_banidos.append((self.ultimo_alvo_x, self.ultimo_alvo_y, 30))
-                        return self.criar_pose(rx, ry, ang_alvo)
-                
+                        return self.criar_pose(rx, ry, ang_olhar)
+
         if dist < 0.6:
-            self.get_logger().info("Fronteira muito próxima! Apenas girando o chassi...")
-            return self.criar_pose(rx, ry, ang_alvo)
+            ang_final = math.atan2(fy - ry, fx - rx)
+            self.get_logger().info("Fronteira muito próxima! Apenas girando o chassi para observar...")
+            return self.criar_pose(rx, ry, ang_final)
         else:
             self.get_logger().info(f"Viajando para área: X={alvo_x:.2f}, Y={alvo_y:.2f}")
-            return self.criar_pose(alvo_x, alvo_y, ang_alvo)
+            return self.criar_pose(alvo_x, alvo_y, ang_destino)
 
     def calcular_zigzag(self):
         if getattr(self, 'zigzag_concluido', False):
